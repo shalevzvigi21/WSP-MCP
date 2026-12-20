@@ -10,6 +10,7 @@ if (-not (Test-Path .env)) {
   @"
 EXPECTED_PHONE=$p
 READ_ONLY=1
+ACTIVE_HOURS=07:00-23:00
 DATA_DIR=data
 "@ | Set-Content -Encoding ASCII .env
   Write-Host "נוצר .env במצב קריאה בלבד: שום הודעה לא תישלח."

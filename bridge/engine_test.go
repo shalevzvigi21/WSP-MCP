@@ -336,3 +336,24 @@ func TestConfirmRateLimit(t *testing.T) {
 		t.Fatalf("אחרי 5 אישורים צפויה הגבלה: %v", last)
 	}
 }
+
+func TestActiveHoursBlockAutoRepliesAtNight(t *testing.T) {
+	e, ms := newEng(t)
+	e.Cfg.ActiveFrom, e.Cfg.ActiveTo = 7*60, 23*60
+	friend(e, "f@s", AutoFull)
+	day := time.Date(2026, 12, 21, 14, 0, 0, 0, loc())
+	night := time.Date(2026, 12, 21, 23, 30, 0, 0, loc())
+	e.Now = func() time.Time { return night }
+	res, _ := e.HandleIncoming(ctx, in("f@s", "היי", 0))
+	if len(ms.Sent) != 0 || !strings.Contains(res, "טיוטה") {
+		t.Fatalf("בלילה צריכה להיווצר טיוטה בלבד: %q", res)
+	}
+	e.Now = func() time.Time { return day }
+	_, _ = e.HandleIncoming(ctx, in("f@s", "היי שוב", 1))
+	if len(ms.Sent) != 1 {
+		t.Fatal("ביום צריך להישלח מענה")
+	}
+	if f, to, ok := parseActiveHours("07:00-23:00"); !ok || f != 420 || to != 1380 {
+		t.Fatal("פענוח שעות")
+	}
+}

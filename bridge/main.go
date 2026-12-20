@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"time"
+	_ "time/tzdata" // אזור הזמן של ישראל גם ב-Windows בלי נתוני מערכת
 )
 
 func env(k, def string) string {

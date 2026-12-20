@@ -31,18 +31,19 @@ type ReplyInput struct {
 }
 
 type Config struct {
-	DailyCap        int           // מקסימום הודעות יוצאות ביום
-	MinGap          time.Duration // רווח מינימלי בין שליחות
-	Jitter          time.Duration // תוספת אקראית מקסימלית
-	DisclaimerEvery int           // תזכורת "לא נשלח ע"י שליו" כל N הודעות
-	APIKinds        []string      // רק סוגי קשר אלה נשלחים ל-API (ברירת מחדל: חבר, משפחה, עבודה). מטופל ולא-מוכר: אף פעם
-	PerMinute       int           // מקסימום הודעות בדקה
-	MaxFailures     int           // כשלי שליחה ברצף עד עצירה אוטומטית
-	ReadOnly        bool          // אין שליחה ואין מענה אוטומטי
-	AllowMCPConfirm bool          // אישור שליחה בתוך שיחה עם Claude ("אשר")
-	MinConfirmAge   time.Duration // גיל מינימלי של טיוטה לפני אישור דרך MCP
-	Allowlist       map[string]bool
-	RequireInbound  bool // לשלוח רק למי שכתב ראשון
+	DailyCap             int           // מקסימום הודעות יוצאות ביום
+	MinGap               time.Duration // רווח מינימלי בין שליחות
+	Jitter               time.Duration // תוספת אקראית מקסימלית
+	DisclaimerEvery      int           // תזכורת "לא נשלח ע"י שליו" כל N הודעות
+	APIKinds             []string      // רק סוגי קשר אלה נשלחים ל-API (ברירת מחדל: חבר, משפחה, עבודה). מטופל ולא-מוכר: אף פעם
+	PerMinute            int           // מקסימום הודעות בדקה
+	MaxFailures          int           // כשלי שליחה ברצף עד עצירה אוטומטית
+	ReadOnly             bool          // אין שליחה ואין מענה אוטומטי
+	AllowMCPConfirm      bool          // אישור שליחה בתוך שיחה עם Claude ("אשר")
+	MinConfirmAge        time.Duration // גיל מינימלי של טיוטה לפני אישור דרך MCP
+	ActiveFrom, ActiveTo int           // שעות פעילות לשליחה אוטומטית, בדקות מחצות. שניהם 0 = תמיד
+	Allowlist            map[string]bool
+	RequireInbound       bool // לשלוח רק למי שכתב ראשון
 }
 
 func DefaultConfig() Config {
@@ -66,6 +67,9 @@ func ConfigFromEnv() Config {
 	}
 	c.ReadOnly = os.Getenv("READ_ONLY") == "1"
 	c.AllowMCPConfirm = os.Getenv("ALLOW_MCP_CONFIRM") != "0"
+	if f, t, ok := parseActiveHours(os.Getenv("ACTIVE_HOURS")); ok {
+		c.ActiveFrom, c.ActiveTo = f, t
+	}
 	if v := os.Getenv("ALLOWLIST"); v != "" {
 		c.Allowlist = map[string]bool{}
 		for _, j := range strings.Split(v, ",") {
@@ -81,6 +85,7 @@ type Engine struct {
 	Rep    Replier // may be nil (no API key) → drafts only via MCP
 	Cfg    Config
 	Sleep  func(time.Duration) // injectable for tests
+	Now    func() time.Time    // לבדיקות
 	OnKill func()              // למשל ניתוק מוואטסאפ
 	mu     sync.Mutex
 	last   time.Time
@@ -160,7 +165,7 @@ func (e *Engine) HandleIncoming(ctx context.Context, m Message) (string, error) 
 		return "", err
 	}
 	scheduling := IsSchedulingIntent(m.Text)
-	auto := c.Autonomy == AutoFull || (c.Autonomy == AutoScheduling && scheduling)
+	auto := e.inActiveHours() && c.Autonomy == AutoFull || (e.inActiveHours() && c.Autonomy == AutoScheduling && scheduling)
 	reply, err := e.Rep.Reply(ctx, ReplyInput{Contact: c, History: hist, StyleHint: e.StyleHint(c.Kind),
 		Scheduler: c.Autonomy == AutoScheduling && scheduling})
 	if err != nil {
@@ -384,4 +389,47 @@ func (e *Engine) ConfirmFromMCP(ctx context.Context, id int64, text, quote strin
 	}
 	e.St.Audit("mcp", "confirm_draft_mcp", d.ChatJID, "approved_by_quote")
 	return e.ApproveDraft(ctx, id, nil, false)
+}
+
+var jerusalem *time.Location
+
+func loc() *time.Location {
+	if jerusalem == nil {
+		l, err := time.LoadLocation("Asia/Jerusalem")
+		if err != nil {
+			l = time.Local
+		}
+		jerusalem = l
+	}
+	return jerusalem
+}
+
+// parseActiveHours parses "07:00-23:00".
+func parseActiveHours(v string) (from, to int, ok bool) {
+	var h1, m1, h2, m2 int
+	if _, err := fmt.Sscanf(strings.TrimSpace(v), "%d:%d-%d:%d", &h1, &m1, &h2, &m2); err != nil {
+		return 0, 0, false
+	}
+	if h1 < 0 || h1 > 23 || h2 < 0 || h2 > 24 || m1 < 0 || m1 > 59 || m2 < 0 || m2 > 59 {
+		return 0, 0, false
+	}
+	return h1*60 + m1, h2*60 + m2, true
+}
+
+// inActiveHours reports whether automatic replies are allowed now (Israel time).
+// Outside the window messages are still saved and drafts still created; a human can approve any time.
+func (e *Engine) inActiveHours() bool {
+	if e.Cfg.ActiveFrom == 0 && e.Cfg.ActiveTo == 0 {
+		return true
+	}
+	now := time.Now()
+	if e.Now != nil {
+		now = e.Now()
+	}
+	n := now.In(loc())
+	m := n.Hour()*60 + n.Minute()
+	if e.Cfg.ActiveFrom <= e.Cfg.ActiveTo {
+		return m >= e.Cfg.ActiveFrom && m < e.Cfg.ActiveTo
+	}
+	return m >= e.Cfg.ActiveFrom || m < e.Cfg.ActiveTo // חלון שחוצה חצות
 }
