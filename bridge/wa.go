@@ -79,7 +79,7 @@ func ConnectWA(ctx context.Context, sessionPath, expectedPhone string, save func
 
 	if cl.Store.ID == nil {
 		qrChan, _ := cl.GetQRChannel(ctx)
-		if err := cl.Connect(); err != nil {
+		if err := connectWithRetry(ctx, cl); err != nil {
 			return nil, err
 		}
 		fmt.Println("סרוק את הקוד מתוך WhatsApp Business ← הגדרות ← מכשירים מקושרים ← קישור מכשיר:")
@@ -93,7 +93,7 @@ func ConnectWA(ctx context.Context, sessionPath, expectedPhone string, save func
 				return nil, fmt.Errorf("פג תוקף הקוד, הפעל שוב")
 			}
 		}
-	} else if err := cl.Connect(); err != nil {
+	} else if err := connectWithRetry(ctx, cl); err != nil {
 		return nil, err
 	}
 
@@ -149,3 +149,22 @@ func (w *WAClient) SendText(ctx context.Context, jid, text string) (string, erro
 }
 
 func (w *WAClient) Close() { w.cl.Disconnect() }
+
+// connectWithRetry tries a few times with growing pauses, and explains likely causes in Hebrew.
+func connectWithRetry(ctx context.Context, cl *whatsmeow.Client) error {
+	var err error
+	for i, wait := 0, 3*time.Second; i < 5; i, wait = i+1, wait*2 {
+		if err = cl.Connect(); err == nil {
+			return nil
+		}
+		fmt.Printf("ניסיון חיבור %d/5 נכשל. מנסה שוב בעוד %v...\n", i+1, wait)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+	fmt.Println("לא הצלחתי להתחבר לשרתי וואטסאפ. סיבות נפוצות: סינון אינטרנט (למשל NetFree), VPN או תוכנת אבטחה שחוסמים WebSocket, או חסימה זמנית ברשת.")
+	fmt.Println("נסה: לכבות VPN, לחבר את המחשב ל-Hotspot של הטלפון, או לבקש מספק הסינון לפתוח את web.whatsapp.com.")
+	return err
+}
