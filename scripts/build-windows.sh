@@ -12,9 +12,10 @@ OUT="dist/pkg-$TAG"; rm -rf "$OUT"; mkdir -p "$OUT"
 cp scripts/windows/setup-windows.ps1 scripts/windows/start.bat scripts/windows/README-HE.txt .env.example "$OUT/"
 echo "$TAG" > "$OUT/VERSION.txt"
 ZIP="dist/allwork-windows-${TAG}.zip"; rm -f "$ZIP"
+ZIPABS="$(pwd)/$ZIP"
 (cd "$OUT" && python3 -c "
 import zipfile,os,sys
-z=zipfile.ZipFile('../../$ZIP'.replace('dist/',''),'w',zipfile.ZIP_DEFLATED)
+z=zipfile.ZipFile(sys.argv[1],'w',zipfile.ZIP_DEFLATED)
 for f in sorted(os.listdir('.')): z.write(f)
-")
+" "$ZIPABS")
 echo "$ZIP"
