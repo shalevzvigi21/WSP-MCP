@@ -178,7 +178,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /login", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(`<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>כניסה</title><link rel="stylesheet" href="/ui.css"></head>
-<body><div class="login card"><h2>כניסה ללוח הבקרה</h2><form method="post" action="/login"><p class="muted">הטוקן נמצא בקובץ <code>data	oken</code> בתיקיית הגשר.</p>
+<body><div class="login card"><h2>כניסה ללוח הבקרה</h2><form method="post" action="/login"><p class="muted">הטוקן נמצא בקובץ <code>data\token</code> בתיקיית הגשר.</p>
 <p><input name="t" type="password" autofocus placeholder="טוקן"></p><p><button class="b pri">כניסה</button></p></form></div></body></html>`))
 	})
 	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) { // הטוקן ב-body, לא ב-URL
