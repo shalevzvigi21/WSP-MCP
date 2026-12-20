@@ -74,7 +74,7 @@ func main() {
 			st.PruneAudit()
 		}
 	}()
-	eng := &Engine{St: st, Cfg: ConfigFromEnv(), Sleep: time.Sleep}
+	eng := &Engine{St: st, Cfg: ConfigFromEnv(), Sleep: time.Sleep, Version: version}
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		eng.Rep = NewClaudeReplier(key, os.Getenv("CLAUDE_MODEL"))
 	} else {
@@ -109,6 +109,7 @@ func main() {
 		defer wa.Close()
 		eng.Snd = wa
 		eng.OnKill = wa.Close
+		eng.Connected = wa.IsConnected
 		for _, f := range []string{"session.db", "messages.db"} {
 			_ = os.Chmod(filepath.Join(dir, f), 0o600)
 		}

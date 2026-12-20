@@ -148,6 +148,8 @@ func (w *WAClient) SendText(ctx context.Context, jid, text string) (string, erro
 	return resp.ID, err
 }
 
+func (w *WAClient) IsConnected() bool { return w.cl.IsConnected() && w.cl.IsLoggedIn() }
+
 func (w *WAClient) Close() { w.cl.Disconnect() }
 
 // connectWithRetry tries a few times with growing pauses, and explains likely causes in Hebrew.

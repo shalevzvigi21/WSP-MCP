@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -355,5 +356,39 @@ func TestActiveHoursBlockAutoRepliesAtNight(t *testing.T) {
 	}
 	if f, to, ok := parseActiveHours("07:00-23:00"); !ok || f != 420 || to != 1380 {
 		t.Fatal("פענוח שעות")
+	}
+}
+
+func TestDashboardRoutesAndHeaders(t *testing.T) {
+	e, _ := newEng(t)
+	e.Version = "vtest"
+	h := (&API{E: e, Token: strings.Repeat("t", 32)}).Handler()
+	do := func(method, path, auth string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		if auth != "" {
+			r.Header.Set("Authorization", "Bearer "+auth)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := do("GET", "/", ""); w.Code != 303 || w.Header().Get("Location") != "/login" {
+		t.Fatalf("בלי טוקן צריך הפניה ל-login: %d", w.Code)
+	}
+	w := do("GET", "/", strings.Repeat("t", 32))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "/ui.js") {
+		t.Fatalf("הדף הראשי: %d", w.Code)
+	}
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("חסרה מדיניות אבטחה: %q", csp)
+	}
+	if w := do("GET", "/api/status", strings.Repeat("t", 32)); !strings.Contains(w.Body.String(), `"version":"vtest"`) {
+		t.Fatalf("סטטוס: %s", w.Body.String())
+	}
+	if w := do("GET", "/api/status", "wrong"); w.Code != 401 {
+		t.Fatal("טוקן שגוי חייב להידחות")
+	}
+	if w := do("GET", "/ui.js", ""); w.Code != 200 || strings.Contains(w.Body.String(), "innerHTML") {
+		t.Fatal("ה-JS לא אמור להשתמש ב-innerHTML")
 	}
 }

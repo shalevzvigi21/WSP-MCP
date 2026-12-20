@@ -80,16 +80,18 @@ func ConfigFromEnv() Config {
 }
 
 type Engine struct {
-	St     *Store
-	Snd    Sender
-	Rep    Replier // may be nil (no API key) → drafts only via MCP
-	Cfg    Config
-	Sleep  func(time.Duration) // injectable for tests
-	Now    func() time.Time    // לבדיקות
-	OnKill func()              // למשל ניתוק מוואטסאפ
-	mu     sync.Mutex
-	last   time.Time
-	fails  int
+	St        *Store
+	Snd       Sender
+	Rep       Replier // may be nil (no API key) → drafts only via MCP
+	Cfg       Config
+	Sleep     func(time.Duration) // injectable for tests
+	Now       func() time.Time    // לבדיקות
+	OnKill    func()              // למשל ניתוק מוואטסאפ
+	Version   string
+	Connected func() bool
+	mu        sync.Mutex
+	last      time.Time
+	fails     int
 }
 
 var (

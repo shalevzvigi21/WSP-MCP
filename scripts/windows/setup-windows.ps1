@@ -24,6 +24,8 @@ Write-Host ""
 Write-Host "עוד רגע יופיע קוד QR. בטלפון (וואטסאפ ביזנס של המספר החדש):"
 Write-Host "הגדרות ← מכשירים מקושרים ← קישור מכשיר, וסרוק. אל תסרוק מהוואטסאפ האישי."
 Write-Host ""
+# פותח את לוח הבקרה בדפדפן כשהגשר מוכן, ומעתיק את הטוקן ללוח (מדביקים Ctrl+V בדף הכניסה)
+Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile -Command `"`$t='$PSScriptRoot\data\token'; for(`$i=0;`$i -lt 90 -and -not (Test-Path `$t);`$i++){Start-Sleep 2}; if(Test-Path `$t){Get-Content `$t -Raw | Set-Clipboard; Start-Process 'http://127.0.0.1:8765/login'}`""
 $exe = Get-ChildItem -Filter "bridge*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 Write-Host "מריץ: $($exe.Name)"
 & $exe.FullName
