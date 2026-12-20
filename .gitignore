@@ -8,3 +8,4 @@ mcp/.venv/
 __pycache__/
 bridge/bridge
 bridge/bridge.exe
+dist/
