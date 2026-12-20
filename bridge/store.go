@@ -14,7 +14,7 @@ import (
 
 // Autonomy levels per contact.
 const (
-	AutoDraftOnly  = "draft_only"      // טיוטה בלבד, שליו מאשר
+	AutoDraftOnly  = "draft_only"      // טיוטה בלבד, שלו מאשר
 	AutoScheduling = "auto_scheduling" // מענה אוטומטי רק לתיאום פגישות
 	AutoFull       = "auto_full"       // מענה אוטומטי מלא
 )
@@ -24,7 +24,7 @@ type Message struct {
 	ChatJID    string `json:"chat_jid"`
 	Sender     string `json:"sender"`
 	FromMe     bool   `json:"from_me"`
-	ByAssist   bool   `json:"by_assistant"` // נשלח ע"י העוזר ולא ע"י שליו
+	ByAssist   bool   `json:"by_assistant"` // נשלח ע"י העוזר ולא ע"י שלו
 	Text       string `json:"text"`
 	TS         int64  `json:"ts"`
 	Suspicious bool   `json:"suspicious_injection,omitempty"`

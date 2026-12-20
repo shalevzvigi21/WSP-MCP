@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const DisclaimerText = "(תזכורת: ההודעה הזו לא נשלחה על ידי שליו אלא על ידי העוזר האישי שלו, קלוד)"
+const DisclaimerText = "(תזכורת: ההודעה הזו לא נשלחה על ידי שלו אלא על ידי העוזר האישי שלו, קלוד)"
 
 // Sender sends a text message. Implemented by the real WhatsApp client and by a mock.
 type Sender interface {
@@ -34,7 +34,7 @@ type Config struct {
 	DailyCap             int           // מקסימום הודעות יוצאות ביום
 	MinGap               time.Duration // רווח מינימלי בין שליחות
 	Jitter               time.Duration // תוספת אקראית מקסימלית
-	DisclaimerEvery      int           // תזכורת "לא נשלח ע"י שליו" כל N הודעות
+	DisclaimerEvery      int           // תזכורת "לא נשלח ע"י שלו" כל N הודעות
 	APIKinds             []string      // רק סוגי קשר אלה נשלחים ל-API (ברירת מחדל: חבר, משפחה, עבודה). מטופל ולא-מוכר: אף פעם
 	PerMinute            int           // מקסימום הודעות בדקה
 	MaxFailures          int           // כשלי שליחה ברצף עד עצירה אוטומטית
@@ -311,7 +311,7 @@ func (e *Engine) StyleHint(kind string) string {
 		}
 	}
 	var b strings.Builder
-	b.WriteString("דוגמאות להודעות ששליו כתב בעצמו לאנשים מסוג זה (חקה את הניסוח, האורך, הקיצורים והאימוג'ים):\n")
+	b.WriteString("דוגמאות להודעות ששלו כתב בעצמו לאנשים מסוג זה (חקה את הניסוח, האורך, הקיצורים והאימוג'ים):\n")
 	for _, s := range samples {
 		b.WriteString("- " + strings.ReplaceAll(s, "\n", " ") + "\n")
 	}
