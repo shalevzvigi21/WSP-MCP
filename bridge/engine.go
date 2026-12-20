@@ -1,0 +1,248 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const DisclaimerText = "(תזכורת: ההודעה הזו לא נשלחה על ידי שליו אלא על ידי העוזר האישי שלו, קלוד)"
+
+// Sender sends a text message. Implemented by the real WhatsApp client and by a mock.
+type Sender interface {
+	SendText(ctx context.Context, jid, text string) (id string, err error)
+}
+
+// Replier produces a reply (or "" for no reply). Implemented by the Claude API client and a mock.
+type Replier interface {
+	Reply(ctx context.Context, in ReplyInput) (string, error)
+}
+
+type ReplyInput struct {
+	Contact   Contact
+	History   []Message
+	StyleHint string
+	Scheduler bool // true: only scheduling replies, never commit to a time
+}
+
+type Config struct {
+	DailyCap        int           // מקסימום הודעות יוצאות ביום
+	MinGap          time.Duration // רווח מינימלי בין שליחות
+	Jitter          time.Duration // תוספת אקראית מקסימלית
+	DisclaimerEvery int           // תזכורת "לא נשלח ע"י שליו" כל N הודעות
+	NoAPIKinds      []string      // סוגי קשר שתוכנם לא נשלח ל-API (ברירת מחדל: מטופל)
+	Allowlist       map[string]bool
+	RequireInbound  bool // לשלוח רק למי שכתב ראשון
+}
+
+func DefaultConfig() Config {
+	return Config{DailyCap: 60, MinGap: 4 * time.Second, Jitter: 6 * time.Second,
+		DisclaimerEvery: 10, NoAPIKinds: []string{"מטופל"}, RequireInbound: true}
+}
+
+func ConfigFromEnv() Config {
+	c := DefaultConfig()
+	if v, err := strconv.Atoi(os.Getenv("DAILY_CAP")); err == nil && v > 0 {
+		c.DailyCap = v
+	}
+	if v, err := strconv.Atoi(os.Getenv("DISCLAIMER_EVERY")); err == nil && v > 0 {
+		c.DisclaimerEvery = v
+	}
+	if v := os.Getenv("NO_API_KINDS"); v != "" {
+		c.NoAPIKinds = strings.Split(v, ",")
+	}
+	if v := os.Getenv("ALLOWLIST"); v != "" {
+		c.Allowlist = map[string]bool{}
+		for _, j := range strings.Split(v, ",") {
+			c.Allowlist[strings.TrimSpace(j)] = true
+		}
+	}
+	return c
+}
+
+type Engine struct {
+	St    *Store
+	Snd   Sender
+	Rep   Replier // may be nil (no API key) → drafts only via MCP
+	Cfg   Config
+	Sleep func(time.Duration) // injectable for tests
+	mu    sync.Mutex
+	last  time.Time
+}
+
+var (
+	ErrNotAllowed = errors.New("איש הקשר לא ברשימת המורשים")
+	ErrNoInbound  = errors.New("אין שליחה לשיחה שהצד השני לא כתב בה ראשון")
+	ErrDailyCap   = errors.New("הגעת לתקרת ההודעות היומית")
+	ErrBadStatus  = errors.New("הטיוטה לא במצב שמאפשר שליחה")
+)
+
+func (e *Engine) noAPI(kind string) bool {
+	for _, k := range e.Cfg.NoAPIKinds {
+		if strings.TrimSpace(k) == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleIncoming stores an incoming message and, depending on the contact's autonomy,
+// creates a draft or replies automatically. Returns a short description of what happened.
+func (e *Engine) HandleIncoming(ctx context.Context, m Message) (string, error) {
+	if err := e.St.SaveMessage(m); err != nil {
+		return "", err
+	}
+	if m.FromMe || e.Rep == nil {
+		return "נשמרה", nil
+	}
+	c, err := e.St.GetContact(m.ChatJID)
+	if err != nil {
+		return "", err
+	}
+	if e.noAPI(c.Kind) {
+		return "נשמרה (סוג קשר שלא נשלח ל-API)", nil
+	}
+	hist, err := e.St.Messages(m.ChatJID, 20)
+	if err != nil {
+		return "", err
+	}
+	scheduling := IsSchedulingIntent(m.Text)
+	auto := c.Autonomy == AutoFull || (c.Autonomy == AutoScheduling && scheduling)
+	reply, err := e.Rep.Reply(ctx, ReplyInput{Contact: c, History: hist, StyleHint: e.StyleHint(c.Kind),
+		Scheduler: c.Autonomy == AutoScheduling && scheduling})
+	if err != nil {
+		return "", err
+	}
+	reply = strings.TrimSpace(reply)
+	if reply == "" {
+		return "אין צורך במענה", nil
+	}
+	if !auto {
+		id, err := e.St.AddDraft(m.ChatJID, reply, "auto")
+		return fmt.Sprintf("נוצרה טיוטה #%d", id), err
+	}
+	if err := e.sendNow(ctx, m.ChatJID, reply); err != nil {
+		// failed guard → fall back to a draft rather than losing the reply
+		id, derr := e.St.AddDraft(m.ChatJID, reply, "auto")
+		if derr != nil {
+			return "", derr
+		}
+		return fmt.Sprintf("מענה אוטומטי נחסם (%v); נוצרה טיוטה #%d", err, id), nil
+	}
+	return "נשלח מענה אוטומטי", nil
+}
+
+// Guard checks every outgoing message, whatever its origin.
+func (e *Engine) guard(chat string) error {
+	if e.Cfg.Allowlist != nil && !e.Cfg.Allowlist[chat] {
+		return ErrNotAllowed
+	}
+	if e.Cfg.RequireInbound {
+		ok, err := e.St.HasIncoming(chat)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrNoInbound
+		}
+	}
+	n, err := e.St.SendsSince(time.Now().Add(-24 * time.Hour).Unix())
+	if err != nil {
+		return err
+	}
+	if n >= e.Cfg.DailyCap {
+		return ErrDailyCap
+	}
+	return nil
+}
+
+// WithDisclaimer appends the periodic "sent by the assistant" notice (1st, 11th, 21st... message).
+func (e *Engine) withDisclaimer(chat, text string) (string, error) {
+	n, err := e.St.BumpAssistCounter(chat)
+	if err != nil {
+		return "", err
+	}
+	if e.Cfg.DisclaimerEvery > 0 && n%e.Cfg.DisclaimerEvery == 1%e.Cfg.DisclaimerEvery {
+		text += "\n\n" + DisclaimerText
+	}
+	return text, nil
+}
+
+func (e *Engine) sendNow(ctx context.Context, chat, text string) error {
+	if err := e.guard(chat); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if wait := e.Cfg.MinGap - time.Since(e.last); wait > 0 && e.Sleep != nil {
+		e.Sleep(wait + jitter(e.Cfg.Jitter))
+	}
+	out, err := e.withDisclaimer(chat, text)
+	if err != nil {
+		return err
+	}
+	id, err := e.Snd.SendText(ctx, chat, out)
+	if err != nil {
+		return err
+	}
+	e.last = time.Now()
+	_ = e.St.LogSend(chat)
+	return e.St.SaveMessage(Message{ID: id, ChatJID: chat, Sender: "me", FromMe: true, ByAssist: true, Text: out, TS: time.Now().Unix()})
+}
+
+// ApproveDraft is the human approval step: optionally edits, then sends.
+func (e *Engine) ApproveDraft(ctx context.Context, id int64, edited *string) error {
+	d, err := e.St.GetDraft(id)
+	if err != nil {
+		return err
+	}
+	if d.Status != "pending" {
+		return ErrBadStatus
+	}
+	text := d.Text
+	if edited != nil && strings.TrimSpace(*edited) != "" {
+		text = strings.TrimSpace(*edited)
+	}
+	if err := e.sendNow(ctx, d.ChatJID, text); err != nil {
+		return err
+	}
+	// A draft Shalev edited teaches the style: store his version as an owner sample.
+	if edited != nil && text != d.Text {
+		_ = e.St.SaveMessage(Message{ID: fmt.Sprintf("edit-%d", id), ChatJID: d.ChatJID, Sender: "me", FromMe: true, ByAssist: false, Text: text, TS: time.Now().Unix()})
+	}
+	return e.St.SetDraft(id, "sent", &text)
+}
+
+// StyleHint builds a Hebrew style description from messages Shalev wrote himself.
+func (e *Engine) StyleHint(kind string) string {
+	samples, err := e.St.OwnerSamples(kind, 12)
+	if err != nil || len(samples) == 0 {
+		samples, _ = e.St.OwnerSamples("", 12)
+		if len(samples) == 0 {
+			return ""
+		}
+	}
+	var b strings.Builder
+	b.WriteString("דוגמאות להודעות ששליו כתב בעצמו לאנשים מסוג זה (חקה את הניסוח, האורך, הקיצורים והאימוג'ים):\n")
+	for _, s := range samples {
+		b.WriteString("- " + strings.ReplaceAll(s, "\n", " ") + "\n")
+	}
+	return b.String()
+}
+
+var schedulingWords = []string{"פגישה", "פגישות", "לקבוע", "תיאום", "לתאם", "להיפגש", "נפגש", "מתי", "שעה", "פנוי", "פנויה", "זמין", "זמינה", "תור", "לדחות", "להקדים", "מחר", "היום", "ביום", "בשבוע"}
+
+// IsSchedulingIntent is a cheap Hebrew heuristic; the autonomy level — not this — is the safety gate.
+func IsSchedulingIntent(text string) bool {
+	for _, w := range schedulingWords {
+		if strings.Contains(text, w) {
+			return true
+		}
+	}
+	return false
+}

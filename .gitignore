@@ -1,0 +1,10 @@
+data/
+*.db
+*.db-*
+.env
+.env.local
+.release-mode
+mcp/.venv/
+__pycache__/
+bridge/bridge
+bridge/bridge.exe

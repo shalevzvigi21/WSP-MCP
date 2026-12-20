@@ -1,0 +1,91 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"time"
+)
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func loadToken(dir string) string {
+	p := filepath.Join(dir, "token")
+	if b, err := os.ReadFile(p); err == nil && len(b) >= 32 {
+		return string(b)
+	}
+	b := make([]byte, 24)
+	_, _ = rand.Read(b)
+	t := hex.EncodeToString(b)
+	_ = os.WriteFile(p, []byte(t), 0o600)
+	return t
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	dir := env("DATA_DIR", "../data")
+	_ = os.MkdirAll(dir, 0o700)
+	st, err := OpenStore(filepath.Join(dir, "messages.db"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer st.Close()
+
+	eng := &Engine{St: st, Cfg: ConfigFromEnv(), Sleep: time.Sleep}
+	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
+		eng.Rep = NewClaudeReplier(key, os.Getenv("CLAUDE_MODEL"))
+	} else {
+		log.Println("אין ANTHROPIC_API_KEY: המערכת תשמור הודעות ותאפשר טיוטות דרך Claude, בלי מענה עצמאי")
+	}
+
+	handle := func(m Message) {
+		res, err := eng.HandleIncoming(ctx, m)
+		if err != nil {
+			log.Println("שגיאה בטיפול בהודעה:", err)
+			return
+		}
+		log.Println("הודעה חדשה:", res) // בלי תוכן ובלי מספרים בלוג
+	}
+
+	if env("MODE", "real") == "mock" {
+		ms := &MockSender{}
+		eng.Snd = ms
+		if eng.Rep == nil {
+			eng.Rep = MockReplier{}
+		}
+		log.Println("מצב mock: שום דבר לא נשלח לוואטסאפ אמיתי")
+		go func() { // הודעה לדוגמה כדי לראות את הזרימה
+			handle(Message{ID: "demo-1", ChatJID: "972500000000@s.whatsapp.net", Sender: "972500000000@s.whatsapp.net",
+				Text: "היי, אפשר לקבוע פגישה מחר?", TS: time.Now().Unix()})
+		}()
+	} else {
+		wa, err := ConnectWA(ctx, filepath.Join(dir, "session.db"), os.Getenv("EXPECTED_PHONE"), handle)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer wa.Close()
+		eng.Snd = wa
+	}
+
+	tok := loadToken(dir)
+	addr := env("LISTEN", "127.0.0.1:8765") // בשרת: מאחורי Docker/SSH tunnel בלבד
+	srv := &http.Server{Addr: addr, Handler: (&API{E: eng, Token: tok}).Handler(), ReadHeaderTimeout: 10 * time.Second}
+	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
+	fmt.Printf("הגשר פעיל על http://%s  (ממשק אישור: /login?t=<הטוקן שב-%s>)\n", addr, filepath.Join(dir, "token"))
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
