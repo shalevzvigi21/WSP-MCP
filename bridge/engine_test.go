@@ -392,3 +392,28 @@ func TestDashboardRoutesAndHeaders(t *testing.T) {
 		t.Fatal("ה-JS לא אמור להשתמש ב-innerHTML")
 	}
 }
+
+// Regression (v0.6.1): the login page once rendered "data\token" as data<TAB>oken.
+func TestLoginPagePathIsLiteral(t *testing.T) {
+	e, _ := newEng(t)
+	h := (&API{E: e, Token: strings.Repeat("t", 32)}).Handler()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/login", nil))
+	body := w.Body.String()
+	if w.Code != 200 {
+		t.Fatalf("login: %d", w.Code)
+	}
+	if !strings.Contains(body, `data\token`) {
+		t.Fatalf("הנתיב data\\token חסר בדף הכניסה")
+	}
+	for _, c := range "\t\x08\x0b\x0c\x00" {
+		if strings.ContainsRune(body, c) && c != '\t' {
+			t.Fatalf("control char %q in login page", c)
+		}
+	}
+	i := strings.Index(body, "הטוקן נמצא")
+	j := strings.Index(body[i:], "</p>")
+	if strings.ContainsRune(body[i:i+j], '\t') {
+		t.Fatal("tab character inside the token sentence")
+	}
+}
