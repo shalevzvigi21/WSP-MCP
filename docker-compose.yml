@@ -1,4 +1,6 @@
-# לשימוש בשרת (VPS) בלבד, אחרי אישור שליו. הפורט נחשף ל-localhost של השרת; הגישה מרחוק דרך SSH tunnel.
+# לשימוש בשרת (VPS) בלבד, אחרי אישור שליו (DEPLOY.md).
+# ממשק האישור והטוקן של הגשר: רק ב-localhost של השרת (SSH tunnel). לעולם לא נחשפים לרשת.
+# רק שרת ה-MCP נחשף החוצה, ורק ב-HTTPS עם MCP_TOKEN.
 services:
   bridge:
     build: ./bridge
@@ -6,3 +8,18 @@ services:
     ports: ["127.0.0.1:8765:8765"]
     volumes: ["./data:/data"]
     env_file: .env
+  mcp:
+    build: ./mcp
+    restart: unless-stopped
+    depends_on: [bridge]
+    volumes: ["./data:/data:ro"]
+    env_file: .env      # MCP_TOKEN, MCP_PUBLIC_HOST, READ_ONLY
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy_data:/data"]
+    env_file: .env
+    depends_on: [mcp]
+volumes:
+  caddy_data:

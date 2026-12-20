@@ -39,13 +39,15 @@ type Config struct {
 	PerMinute       int           // מקסימום הודעות בדקה
 	MaxFailures     int           // כשלי שליחה ברצף עד עצירה אוטומטית
 	ReadOnly        bool          // אין שליחה ואין מענה אוטומטי
+	AllowMCPConfirm bool          // אישור שליחה בתוך שיחה עם Claude ("אשר")
+	MinConfirmAge   time.Duration // גיל מינימלי של טיוטה לפני אישור דרך MCP
 	Allowlist       map[string]bool
 	RequireInbound  bool // לשלוח רק למי שכתב ראשון
 }
 
 func DefaultConfig() Config {
 	return Config{DailyCap: 60, MinGap: 4 * time.Second, Jitter: 6 * time.Second,
-		DisclaimerEvery: 10, APIKinds: []string{"חבר", "משפחה", "עבודה"}, PerMinute: 20, MaxFailures: 3, RequireInbound: true}
+		DisclaimerEvery: 10, APIKinds: []string{"חבר", "משפחה", "עבודה"}, PerMinute: 20, MaxFailures: 3, AllowMCPConfirm: true, MinConfirmAge: 5 * time.Second, RequireInbound: true}
 }
 
 func ConfigFromEnv() Config {
@@ -63,6 +65,7 @@ func ConfigFromEnv() Config {
 		c.PerMinute = v
 	}
 	c.ReadOnly = os.Getenv("READ_ONLY") == "1"
+	c.AllowMCPConfirm = os.Getenv("ALLOW_MCP_CONFIRM") != "0"
 	if v := os.Getenv("ALLOWLIST"); v != "" {
 		c.Allowlist = map[string]bool{}
 		for _, j := range strings.Split(v, ",") {
@@ -85,14 +88,21 @@ type Engine struct {
 }
 
 var (
-	ErrNotAllowed = errors.New("איש הקשר לא ברשימת המורשים")
-	ErrNoInbound  = errors.New("אין שליחה לשיחה שהצד השני לא כתב בה ראשון")
-	ErrDailyCap   = errors.New("הגעת לתקרת ההודעות היומית")
-	ErrBadStatus  = errors.New("הטיוטה לא במצב שמאפשר שליחה")
-	ErrKilled     = errors.New("המערכת מושהית (עצור הכול). חידוש רק ידני")
-	ErrReadOnly   = errors.New("מצב קריאה בלבד: אין שליחה")
-	ErrPerMinute  = errors.New("חרגת ממגבלת ההודעות לדקה, נסה בעוד רגע")
-	ErrUnknown    = errors.New("הנמען לא מוגדר אצלך כאיש קשר. נדרש אישור נוסף מפורש")
+	ErrNotAllowed    = errors.New("איש הקשר לא ברשימת המורשים")
+	ErrNoInbound     = errors.New("אין שליחה לשיחה שהצד השני לא כתב בה ראשון")
+	ErrDailyCap      = errors.New("הגעת לתקרת ההודעות היומית")
+	ErrBadStatus     = errors.New("הטיוטה לא במצב שמאפשר שליחה")
+	ErrKilled        = errors.New("המערכת מושהית (עצור הכול). חידוש רק ידני")
+	ErrReadOnly      = errors.New("מצב קריאה בלבד: אין שליחה")
+	ErrPerMinute     = errors.New("חרגת ממגבלת ההודעות לדקה, נסה בעוד רגע")
+	ErrNoMCPConfirm  = errors.New("אישור בתוך שיחה כבוי. אשר בממשק הגשר")
+	ErrConfirmDenied = errors.New("אישור בשיחה אפשרי רק לטיוטה שנוצרה ע\"י Claude לנמען מוגדר")
+	ErrTextMismatch  = errors.New("הטקסט שנשלח לאישור שונה מהטיוטה. הצג למשתמש את הטקסט המדויק ובקש אישור מחדש")
+	ErrNoApproval    = errors.New("חסר ציטוט של אישור מפורש מהמשתמש (למשל \"אשר\")")
+	ErrTooFast       = errors.New("הטיוטה נוצרה הרגע. הצג אותה למשתמש והמתן לאישור שלו")
+	ErrSuspicious    = errors.New("בשיחה יש הודעה חשודה בהזרקת פקודה. אשר ידנית בממשק הגשר")
+	ErrConfirmRate   = errors.New("יותר מדי אישורים בשיחה בזמן קצר. אשר בממשק הגשר")
+	ErrUnknown       = errors.New("הנמען לא מוגדר אצלך כאיש קשר. נדרש אישור נוסף מפורש")
 )
 
 // apiAllowed: only explicitly listed relationship kinds may be sent to the Claude API.
@@ -311,4 +321,67 @@ func IsSchedulingIntent(text string) bool {
 		}
 	}
 	return false
+}
+
+var approveWords = map[string]bool{"אשר": true, "אישור": true, "מאשר": true, "שלח": true, "תשלח": true, "כן": true, "סבבה": true, "אוקיי": true, "בסדר": true, "approve": true, "send": true, "ok": true, "yes": true}
+var denyWords = map[string]bool{"לא": true, "אל": true, "בטל": true, "עצור": true, "no": true, "dont": true, "stop": true, "cancel": true}
+
+// approvalQuote checks that the user's own words (quoted by Claude) look like a clear approval.
+func approvalQuote(q string) bool {
+	q = strings.ToLower(strings.TrimSpace(q))
+	if q == "" || len([]rune(q)) > 40 {
+		return false
+	}
+	ok := false
+	for _, w := range strings.Fields(strings.NewReplacer(".", " ", ",", " ", "!", " ", "'", "").Replace(q)) {
+		if denyWords[w] {
+			return false
+		}
+		if approveWords[w] {
+			ok = true
+		}
+	}
+	return ok
+}
+
+// ConfirmFromMCP lets Shalev approve a draft by saying "אשר" in a live Claude chat.
+// It is deliberately narrower than the UI approval: see the checks below.
+func (e *Engine) ConfirmFromMCP(ctx context.Context, id int64, text, quote string) error {
+	if !e.Cfg.AllowMCPConfirm {
+		return ErrNoMCPConfirm
+	}
+	d, err := e.St.GetDraft(id)
+	if err != nil {
+		return err
+	}
+	if d.Status != "pending" {
+		return ErrBadStatus
+	}
+	if d.Source != "claude_mcp" {
+		return ErrConfirmDenied
+	}
+	if c, err := e.St.GetContact(d.ChatJID); err != nil || !c.Known {
+		return ErrConfirmDenied
+	}
+	if strings.TrimSpace(text) != strings.TrimSpace(d.Text) {
+		return ErrTextMismatch
+	}
+	if !approvalQuote(quote) {
+		return ErrNoApproval
+	}
+	if time.Since(time.Unix(d.CreatedAt, 0)) < e.Cfg.MinConfirmAge {
+		return ErrTooFast
+	}
+	if recent, err := e.St.Messages(d.ChatJID, 10); err == nil {
+		for _, m := range recent {
+			if !m.FromMe && DetectInjection(m.Text) {
+				return ErrSuspicious
+			}
+		}
+	}
+	if n := e.St.AuditCount("confirm_draft_mcp", time.Now().Add(-10*time.Minute).Unix()); n >= 5 {
+		return ErrConfirmRate
+	}
+	e.St.Audit("mcp", "confirm_draft_mcp", d.ChatJID, "approved_by_quote")
+	return e.ApproveDraft(ctx, id, nil, false)
 }

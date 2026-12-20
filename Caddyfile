@@ -1,0 +1,4 @@
+# TLS אוטומטי. MCP_PUBLIC_HOST הוא הדומיין שמצביע לשרת (נקבע ב-.env).
+{$MCP_PUBLIC_HOST} {
+	reverse_proxy mcp:8766
+}

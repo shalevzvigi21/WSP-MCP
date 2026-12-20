@@ -481,3 +481,9 @@ func (s *Store) PruneAudit() {
 func (s *Store) RejectAllPending() {
 	_, _ = s.db.Exec(`UPDATE drafts SET status='rejected' WHERE status='pending'`)
 }
+
+func (s *Store) AuditCount(action string, since int64) int {
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM audit WHERE action=? AND ts>=?`, action, since).Scan(&n)
+	return n
+}

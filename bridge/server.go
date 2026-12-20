@@ -122,6 +122,10 @@ func (a *API) Handler() http.Handler {
 			http.Error(w, "בקשה לא תקינה", 400)
 			return
 		}
+		if a.actor(r) == "mcp" && c.Autonomy != AutoDraftOnly { // העלאת עצמאות: רק אדם בממשק
+			http.Error(w, "העלאת רמת עצמאות אפשרית רק מהממשק (/contacts)", http.StatusForbidden)
+			return
+		}
 		st.Audit(a.actor(r), "set_contact", c.JID, "ok")
 		js(w, map[string]bool{"ok": true}, st.SetContact(c))
 	}))
@@ -147,6 +151,33 @@ func (a *API) Handler() http.Handler {
 		}
 		v, err := st.Drafts(s)
 		js(w, v, err)
+	}))
+	mux.HandleFunc("POST /api/drafts/confirm", a.auth(func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			ID    int64
+			Text  string
+			Quote string
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&q); err != nil {
+			http.Error(w, "בקשה לא תקינה", 400)
+			return
+		}
+		if err := a.E.ConfirmFromMCP(r.Context(), q.ID, q.Text, q.Quote); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		js(w, map[string]string{"status": "sent"}, nil)
+	}))
+	mux.HandleFunc("GET /contacts", a.auth(a.contactsPage))
+	mux.HandleFunc("POST /contacts", a.auth(func(w http.ResponseWriter, r *http.Request) {
+		c := Contact{JID: r.FormValue("jid"), Name: r.FormValue("name"), Kind: r.FormValue("kind"), Tone: r.FormValue("tone"),
+			Autonomy: r.FormValue("autonomy"), Notes: r.FormValue("notes"), NoDisclaimer: r.FormValue("no_disclaimer") == "1"}
+		if err := a.E.St.SetContact(c); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		a.E.St.Audit("ui", "set_contact", c.JID, "ok")
+		http.Redirect(w, r, "/contacts", http.StatusSeeOther)
 	}))
 	mux.HandleFunc("POST /approve", a.auth(func(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
@@ -228,4 +259,42 @@ func (a *API) page(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = pageTpl.Execute(w, map[string]any{"Rows": rows, "Killed": a.E.Killed(), "ReadOnly": a.E.Cfg.ReadOnly,
 		"Pairing": a.E.St.KVGet("needs_pairing") == "1"})
+}
+
+var contactsTpl = template.Must(template.New("c").Parse(`<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>אנשי קשר</title>
+<style>body{font-family:system-ui,Arial;max-width:760px;margin:2rem auto;padding:0 1rem;background:#f6f7f9}
+.card{background:#fff;border-radius:12px;padding:1rem;margin:1rem 0;box-shadow:0 1px 3px #0002}
+select,input{font:inherit;padding:.3rem;margin:.2rem}button{font:inherit;padding:.4rem 1rem}</style></head><body>
+<h1>אנשי קשר ורמת קרבה</h1><p><a href="/">חזרה לטיוטות</a></p>
+{{range .Rows}}<form class="card" method="post" action="/contacts"><input type="hidden" name="jid" value="{{.JID}}">
+<b>{{if .Name}}{{.Name}}{{else}}ללא שם{{end}}</b> <span dir="ltr">{{.Phone}}</span><br>
+שם: <input name="name" value="{{.Name}}">
+סוג: <select name="kind">{{$k := .Kind}}{{range $.Kinds}}<option {{if eq . $k}}selected{{end}}>{{.}}</option>{{end}}</select>
+טון: <select name="tone">{{$t := .Tone}}{{range $.Tones}}<option {{if eq . $t}}selected{{end}}>{{.}}</option>{{end}}</select><br>
+עצמאות: <select name="autonomy">{{$a := .Autonomy}}
+<option value="draft_only" {{if eq $a "draft_only"}}selected{{end}}>טיוטה בלבד, באישורי</option>
+<option value="auto_scheduling" {{if eq $a "auto_scheduling"}}selected{{end}}>מענה אוטומטי לתיאום פגישות</option>
+<option value="auto_full" {{if eq $a "auto_full"}}selected{{end}}>מענה אוטומטי מלא</option></select>
+<label><input type="checkbox" name="no_disclaimer" value="1" {{if .NoDisclaimer}}checked{{end}}> בלי תזכורת "נכתב ע"י העוזר"</label><br>
+הערות: <input name="notes" value="{{.Notes}}" size="40"> <button>שמור</button></form>{{else}}<p>עוד אין שיחות.</p>{{end}}</body></html>`))
+
+func (a *API) contactsPage(w http.ResponseWriter, r *http.Request) {
+	chats, err := a.E.St.Chats(200)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	type row struct {
+		Contact
+		Phone string
+	}
+	var rows []row
+	for _, ch := range chats {
+		c, _ := a.E.St.GetContact(ch.JID)
+		rows = append(rows, row{c, strings.SplitN(ch.JID, "@", 2)[0]})
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = contactsTpl.Execute(w, map[string]any{"Rows": rows,
+		"Kinds": []string{"מטופל", "חבר", "משפחה", "עבודה", "לא מוכר"}, "Tones": []string{"רשמי", "חברי", "חם"}})
 }

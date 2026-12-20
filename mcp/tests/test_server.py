@@ -13,21 +13,23 @@ def tool_names(app):
     return {t.name for t in asyncio.run(app.list_tools())}
 
 
-def test_no_send_tool_exists():
+def test_no_raw_send_tool_only_draft_confirmation():
     names = tool_names(server.build())
     assert not [n for n in names if "send" in n.lower()], names
+    assert "confirm_draft" in names  # אישור רק לטיוטה קיימת, לא שליחה חופשית
 
 
 def test_read_only_removes_write_tools(monkeypatch):
     monkeypatch.setattr(server, "READ_ONLY", True)
     names = tool_names(server.build())
-    assert "draft_message" not in names and "set_contact_profile" not in names
+    assert not {"draft_message", "set_contact_profile", "confirm_draft"} & names
     assert "read_messages" in names
 
 
-def test_bad_autonomy_rejected():
-    with pytest.raises(ValueError):
-        server.set_contact_profile("a@s", "x", "חבר", "חברי", autonomy="send_all")
+def test_mcp_cannot_raise_autonomy():
+    for a in ("auto_full", "auto_scheduling", "send_all"):
+        with pytest.raises(ValueError):
+            server.set_contact_profile("a@s", "x", "חבר", "חברי", autonomy=a)
 
 
 def test_incoming_text_wrapped_and_neutralized(monkeypatch):
@@ -43,3 +45,34 @@ def test_draft_calls_bridge(monkeypatch):
     monkeypatch.setattr(server, "_call", lambda m, p, **kw: calls.append((m, p, kw)) or {"id": 7})
     r = server.draft_message("a@s", "היי")
     assert r["status"] == "pending" and calls[0][1] == "/api/drafts"
+
+
+def test_remote_bearer_gate():
+    import asyncio
+
+    async def inner(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    gate = server.BearerGate(inner, "T" * 40, max_fail=3)
+
+    def call(auth):
+        out = []
+
+        async def send(m):
+            out.append(m)
+
+        scope = {"type": "http", "client": ("1.2.3.4", 1), "headers": [(b"authorization", auth.encode())] if auth else []}
+        asyncio.run(gate(scope, None, send))
+        return out[0]["status"]
+
+    assert call("") == 401 and call("Bearer wrong") == 401
+    assert call("Bearer " + "T" * 40) == 200
+    assert call("Bearer x") == 401
+    assert call("Bearer " + "T" * 40) == 429  # ננעל אחרי ניסיונות כושלים חוזרים
+
+
+def test_remote_requires_strong_token(monkeypatch):
+    monkeypatch.setenv("MCP_TOKEN", "short")
+    with pytest.raises(SystemExit):
+        server.remote_app()
