@@ -33,7 +33,15 @@ func loadToken(dir string) string {
 	return t
 }
 
+// version נקבע בבנייה (ldflags) מקובץ VERSION ומה-commit. מוצג בהפעלה ובשם הקובץ.
+var version = "dev"
+
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "-version" || os.Args[1] == "--version") {
+		fmt.Println(version)
+		return
+	}
+	log.Printf("גשר וואטסאפ — גרסה %s", version)
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" { // ל-HEALTHCHECK של Docker (אין shell בתמונה)
 		resp, err := http.Get("http://127.0.0.1:8765/healthz")
 		if err != nil || resp.StatusCode != 200 {

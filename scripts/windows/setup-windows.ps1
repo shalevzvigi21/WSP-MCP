@@ -24,6 +24,8 @@ Write-Host ""
 Write-Host "עוד רגע יופיע קוד QR. בטלפון (וואטסאפ ביזנס של המספר החדש):"
 Write-Host "הגדרות ← מכשירים מקושרים ← קישור מכשיר, וסרוק. אל תסרוק מהוואטסאפ האישי."
 Write-Host ""
-& .\bridge.exe
+$exe = Get-ChildItem -Filter "bridge*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Write-Host "מריץ: $($exe.Name)"
+& $exe.FullName
 Write-Host "הגשר נעצר."
 Read-Host "לחץ Enter לסגירה"
