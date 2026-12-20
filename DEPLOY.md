@@ -18,7 +18,7 @@
 1. **הכנת השרת (כ-root, פעם אחת):**
    `bash deploy/provision.sh "ssh-ed25519 AAAA... "`
    יוצר משתמש `allwork`, SSH במפתח בלבד, חומת אש (22/80/443), fail2ban, עדכוני אבטחה ו-Docker. לפני שמתנתק, בחלון נוסף בדוק התחברות כ-`allwork`, ורק אז `systemctl reload ssh`.
-2. **הורדת הקוד (כ-allwork):** `cd /srv/allwork && git clone -b claude/cool-gates-38oj0f <repo> app && cd app`.
+2. **הורדת הקוד (כ-allwork):** `cd /srv/allwork && git clone https://github.com/shalevzvigi21/WSP-MCP.git app && cd app`.
 3. **הצפנה במנוחה, אופציונלי:** `sudo bash deploy/luks-data.sh`. הסשן וההודעות בתוך דיסק מוצפן. המחיר: אחרי כל אתחול הגשר לא יעלה לבד, ותצטרך להריץ `sudo bash deploy/unlock.sh` ולהזין סיסמה. בלי זה, ההצפנה היא רק זו של הספק (אם יש).
 4. **קובץ הגדרות:** `bash deploy/gen-env.sh`. מייצר `MCP_TOKEN` אקראי ומתחיל ב-`READ_ONLY=1`.
 5. **עלייה ראשונה (בלי שליחה):** `docker compose up -d --build` (עם LUKS: `-f docker-compose.yml -f docker-compose.luks.yml`).
