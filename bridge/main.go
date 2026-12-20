@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -60,6 +61,13 @@ func main() {
 	}
 	defer st.Close()
 
+	// מופע יחיד: תופסים את הפורט לפני החיבור לוואטסאפ. מופע שני על אותו סשן היה דוחק את הראשון החוצה.
+	addr := env("LISTEN", "127.0.0.1:8765") // בשרת: מאחורי Docker/SSH tunnel בלבד
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatal("הגשר כבר רץ (או שהפורט תפוס), לא מפעיל מופע שני: ", Redact(err.Error()))
+	}
+
 	st.PruneAudit()
 	go func() {
 		for range time.Tick(24 * time.Hour) {
@@ -107,11 +115,10 @@ func main() {
 	}
 
 	tok := loadToken(dir)
-	addr := env("LISTEN", "127.0.0.1:8765") // בשרת: מאחורי Docker/SSH tunnel בלבד
 	srv := &http.Server{Addr: addr, Handler: (&API{E: eng, Token: tok}).Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
 	fmt.Printf("הגשר פעיל על http://%s  (ממשק אישור: /login, הטוקן בקובץ %s)\n", addr, filepath.Join(dir, "token"))
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
 }

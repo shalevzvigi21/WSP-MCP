@@ -13,8 +13,11 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 uv sync --frozen --no-dev
 
 # 2. איפה נמצאים נתוני הגשר (קובץ הטוקן)
-$bridgeData = Read-Host "הדבק את הנתיב המלא לתיקייה data של הגשר (למשל C:\\Users\\...\\allwork-windows-...\\data)"
-if (-not (Test-Path (Join-Path $bridgeData "token"))) { Write-Host "לא נמצא קובץ token בתיקייה הזו. ודא שהגשר רץ לפחות פעם אחת."; Read-Host "Enter"; exit }
+$shared = Join-Path $env:ProgramData "ClaudeWhatsApp\data"
+if (Test-Path (Join-Path $shared "token")) { $bridgeData = $shared; Write-Host "נמצאה התקנה משותפת: $shared" } else {
+  $bridgeData = Read-Host "הדבק את הנתיב המלא לתיקייה data של הגשר (למשל C:\\Users\\...\\allwork-windows-...\\data)"
+  if (-not (Test-Path (Join-Path $bridgeData "token"))) { Write-Host "לא נמצא קובץ token בתיקייה הזו. ודא שהגשר רץ לפחות פעם אחת."; Read-Host "Enter"; exit }
+}
 
 $entry = [ordered]@{
   command = "uv"
