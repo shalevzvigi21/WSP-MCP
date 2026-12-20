@@ -1,6 +1,6 @@
 # לשימוש בשרת (VPS) בלבד, אחרי אישור שליו (DEPLOY.md).
-# ממשק האישור והטוקן של הגשר: רק ב-localhost של השרת (SSH tunnel). לעולם לא נחשפים לרשת.
-# רק שרת ה-MCP נחשף החוצה, ורק ב-HTTPS עם MCP_TOKEN.
+# ממשק האישור והטוקן של הגשר: רק ב-localhost של השרת (SSH tunnel). רק שרת ה-MCP נחשף, ב-HTTPS עם MCP_TOKEN.
+# מפתח ה-API וה-EXPECTED_PHONE מגיעים רק לגשר; ל-MCP ול-Caddy מועבר רק מה שהם צריכים.
 services:
   bridge:
     build: ./bridge
@@ -8,18 +8,35 @@ services:
     ports: ["127.0.0.1:8765:8765"]
     volumes: ["./data:/data"]
     env_file: .env
+    user: "${APP_UID:-1000}:${APP_UID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
   mcp:
     build: ./mcp
     restart: unless-stopped
     depends_on: [bridge]
     volumes: ["./data:/data:ro"]
-    env_file: .env      # MCP_TOKEN, MCP_PUBLIC_HOST, READ_ONLY
+    environment: [MCP_TOKEN, MCP_PUBLIC_HOST, READ_ONLY]
+    user: "${APP_UID:-1000}:${APP_UID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8766), 3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
   caddy:
     image: caddy:2
     restart: unless-stopped
     ports: ["80:80", "443:443"]
-    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy_data:/data"]
-    env_file: .env
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy_data:/data", "caddy_config:/config"]
+    environment: [MCP_PUBLIC_HOST]
     depends_on: [mcp]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
 volumes:
   caddy_data:
+  caddy_config:

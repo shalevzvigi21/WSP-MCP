@@ -1,0 +1,5 @@
+# שכבה אופציונלית להצפנת data/ ב-LUKS: בלי הפעלה אוטומטית אחרי אתחול (מפעילים רק אחרי פתיחת הדיסק, deploy/unlock.sh).
+services:
+  bridge: { restart: "no" }
+  mcp: { restart: "no" }
+  caddy: { restart: "no" }

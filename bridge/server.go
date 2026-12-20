@@ -196,6 +196,9 @@ func (a *API) Handler() http.Handler {
 		_ = st.SetDraft(id, "rejected", nil)
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	}))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { // בלי נתונים, בלי אימות
+		_, _ = w.Write([]byte("ok"))
+	})
 	mux.HandleFunc("GET /{$}", a.auth(a.page))
 	mux.HandleFunc("GET /login", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

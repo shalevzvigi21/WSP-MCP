@@ -33,6 +33,13 @@ func loadToken(dir string) string {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" { // ל-HEALTHCHECK של Docker (אין shell בתמונה)
+		resp, err := http.Get("http://127.0.0.1:8765/healthz")
+		if err != nil || resp.StatusCode != 200 {
+			os.Exit(1)
+		}
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
