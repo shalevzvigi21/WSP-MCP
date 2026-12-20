@@ -1,4 +1,4 @@
-# לשימוש בשרת (VPS) בלבד, אחרי אישור שליו (DEPLOY.md).
+# לשימוש בשרת (VPS) בלבד, אחרי אישור שלו (DEPLOY.md).
 # ממשק האישור והטוקן של הגשר: רק ב-localhost של השרת (SSH tunnel). רק שרת ה-MCP נחשף, ב-HTTPS עם MCP_TOKEN.
 # מפתח ה-API וה-EXPECTED_PHONE מגיעים רק לגשר; ל-MCP ול-Caddy מועבר רק מה שהם צריכים.
 services:
