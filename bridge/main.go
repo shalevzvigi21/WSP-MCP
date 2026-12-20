@@ -44,6 +44,12 @@ func main() {
 	}
 	defer st.Close()
 
+	st.PruneAudit()
+	go func() {
+		for range time.Tick(24 * time.Hour) {
+			st.PruneAudit()
+		}
+	}()
 	eng := &Engine{St: st, Cfg: ConfigFromEnv(), Sleep: time.Sleep}
 	if key := os.Getenv("ANTHROPIC_API_KEY"); key != "" {
 		eng.Rep = NewClaudeReplier(key, os.Getenv("CLAUDE_MODEL"))
@@ -54,7 +60,7 @@ func main() {
 	handle := func(m Message) {
 		res, err := eng.HandleIncoming(ctx, m)
 		if err != nil {
-			log.Println("שגיאה בטיפול בהודעה:", err)
+			log.Println("שגיאה בטיפול בהודעה:", Redact(err.Error()))
 			return
 		}
 		log.Println("הודעה חדשה:", res) // בלי תוכן ובלי מספרים בלוג
@@ -72,19 +78,23 @@ func main() {
 				Text: "היי, אפשר לקבוע פגישה מחר?", TS: time.Now().Unix()})
 		}()
 	} else {
-		wa, err := ConnectWA(ctx, filepath.Join(dir, "session.db"), os.Getenv("EXPECTED_PHONE"), handle)
+		wa, err := ConnectWA(ctx, filepath.Join(dir, "session.db"), os.Getenv("EXPECTED_PHONE"), st.SaveMessage, handle, st)
 		if err != nil {
-			log.Fatal(err)
+			log.Fatal(Redact(err.Error()))
 		}
 		defer wa.Close()
 		eng.Snd = wa
+		eng.OnKill = wa.Close
+		for _, f := range []string{"session.db", "messages.db"} {
+			_ = os.Chmod(filepath.Join(dir, f), 0o600)
+		}
 	}
 
 	tok := loadToken(dir)
 	addr := env("LISTEN", "127.0.0.1:8765") // בשרת: מאחורי Docker/SSH tunnel בלבד
 	srv := &http.Server{Addr: addr, Handler: (&API{E: eng, Token: tok}).Handler(), ReadHeaderTimeout: 10 * time.Second}
 	go func() { <-ctx.Done(); _ = srv.Shutdown(context.Background()) }()
-	fmt.Printf("הגשר פעיל על http://%s  (ממשק אישור: /login?t=<הטוקן שב-%s>)\n", addr, filepath.Join(dir, "token"))
+	fmt.Printf("הגשר פעיל על http://%s  (ממשק אישור: /login, הטוקן בקובץ %s)\n", addr, filepath.Join(dir, "token"))
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}

@@ -35,14 +35,17 @@ type Config struct {
 	MinGap          time.Duration // רווח מינימלי בין שליחות
 	Jitter          time.Duration // תוספת אקראית מקסימלית
 	DisclaimerEvery int           // תזכורת "לא נשלח ע"י שליו" כל N הודעות
-	NoAPIKinds      []string      // סוגי קשר שתוכנם לא נשלח ל-API (ברירת מחדל: מטופל)
+	APIKinds        []string      // רק סוגי קשר אלה נשלחים ל-API (ברירת מחדל: חבר, משפחה, עבודה). מטופל ולא-מוכר: אף פעם
+	PerMinute       int           // מקסימום הודעות בדקה
+	MaxFailures     int           // כשלי שליחה ברצף עד עצירה אוטומטית
+	ReadOnly        bool          // אין שליחה ואין מענה אוטומטי
 	Allowlist       map[string]bool
 	RequireInbound  bool // לשלוח רק למי שכתב ראשון
 }
 
 func DefaultConfig() Config {
 	return Config{DailyCap: 60, MinGap: 4 * time.Second, Jitter: 6 * time.Second,
-		DisclaimerEvery: 10, NoAPIKinds: []string{"מטופל"}, RequireInbound: true}
+		DisclaimerEvery: 10, APIKinds: []string{"חבר", "משפחה", "עבודה"}, PerMinute: 20, MaxFailures: 3, RequireInbound: true}
 }
 
 func ConfigFromEnv() Config {
@@ -53,9 +56,13 @@ func ConfigFromEnv() Config {
 	if v, err := strconv.Atoi(os.Getenv("DISCLAIMER_EVERY")); err == nil && v > 0 {
 		c.DisclaimerEvery = v
 	}
-	if v := os.Getenv("NO_API_KINDS"); v != "" {
-		c.NoAPIKinds = strings.Split(v, ",")
+	if v := os.Getenv("API_KINDS"); v != "" {
+		c.APIKinds = strings.Split(v, ",")
 	}
+	if v, err := strconv.Atoi(os.Getenv("PER_MINUTE")); err == nil && v > 0 {
+		c.PerMinute = v
+	}
+	c.ReadOnly = os.Getenv("READ_ONLY") == "1"
 	if v := os.Getenv("ALLOWLIST"); v != "" {
 		c.Allowlist = map[string]bool{}
 		for _, j := range strings.Split(v, ",") {
@@ -66,13 +73,15 @@ func ConfigFromEnv() Config {
 }
 
 type Engine struct {
-	St    *Store
-	Snd   Sender
-	Rep   Replier // may be nil (no API key) → drafts only via MCP
-	Cfg   Config
-	Sleep func(time.Duration) // injectable for tests
-	mu    sync.Mutex
-	last  time.Time
+	St     *Store
+	Snd    Sender
+	Rep    Replier // may be nil (no API key) → drafts only via MCP
+	Cfg    Config
+	Sleep  func(time.Duration) // injectable for tests
+	OnKill func()              // למשל ניתוק מוואטסאפ
+	mu     sync.Mutex
+	last   time.Time
+	fails  int
 }
 
 var (
@@ -80,15 +89,40 @@ var (
 	ErrNoInbound  = errors.New("אין שליחה לשיחה שהצד השני לא כתב בה ראשון")
 	ErrDailyCap   = errors.New("הגעת לתקרת ההודעות היומית")
 	ErrBadStatus  = errors.New("הטיוטה לא במצב שמאפשר שליחה")
+	ErrKilled     = errors.New("המערכת מושהית (עצור הכול). חידוש רק ידני")
+	ErrReadOnly   = errors.New("מצב קריאה בלבד: אין שליחה")
+	ErrPerMinute  = errors.New("חרגת ממגבלת ההודעות לדקה, נסה בעוד רגע")
+	ErrUnknown    = errors.New("הנמען לא מוגדר אצלך כאיש קשר. נדרש אישור נוסף מפורש")
 )
 
-func (e *Engine) noAPI(kind string) bool {
-	for _, k := range e.Cfg.NoAPIKinds {
+// apiAllowed: only explicitly listed relationship kinds may be sent to the Claude API.
+func (e *Engine) apiAllowed(kind string) bool {
+	for _, k := range e.Cfg.APIKinds {
 		if strings.TrimSpace(k) == kind {
 			return true
 		}
 	}
 	return false
+}
+
+func (e *Engine) Killed() bool { return e.St.KVGet("killed") == "1" }
+
+// Kill is the "stop everything" switch: no more sending, pending drafts rejected, WhatsApp disconnected.
+func (e *Engine) Kill(actor string) {
+	_ = e.St.KVSet("killed", "1")
+	e.St.RejectAllPending()
+	e.St.Audit(actor, "kill", "", "ok")
+	if e.OnKill != nil {
+		e.OnKill()
+	}
+}
+
+func (e *Engine) Resume(actor string) {
+	_ = e.St.KVSet("killed", "0")
+	e.mu.Lock()
+	e.fails = 0
+	e.mu.Unlock()
+	e.St.Audit(actor, "resume", "", "ok")
 }
 
 // HandleIncoming stores an incoming message and, depending on the contact's autonomy,
@@ -97,15 +131,19 @@ func (e *Engine) HandleIncoming(ctx context.Context, m Message) (string, error) 
 	if err := e.St.SaveMessage(m); err != nil {
 		return "", err
 	}
-	if m.FromMe || e.Rep == nil {
+	if m.FromMe || e.Rep == nil || e.Cfg.ReadOnly || e.Killed() {
 		return "נשמרה", nil
+	}
+	if DetectInjection(m.Text) {
+		e.St.Audit("system", "injection_suspected", m.ChatJID, "blocked")
+		return "נשמרה. זוהה חשד להזרקת פקודה: אין מענה אוטומטי ואין שליחה ל-API", nil
 	}
 	c, err := e.St.GetContact(m.ChatJID)
 	if err != nil {
 		return "", err
 	}
-	if e.noAPI(c.Kind) {
-		return "נשמרה (סוג קשר שלא נשלח ל-API)", nil
+	if !e.apiAllowed(c.Kind) {
+		return "נשמרה (סוג קשר שתוכנו לא נשלח ל-API)", nil
 	}
 	hist, err := e.St.Messages(m.ChatJID, 20)
 	if err != nil {
@@ -139,6 +177,12 @@ func (e *Engine) HandleIncoming(ctx context.Context, m Message) (string, error) 
 
 // Guard checks every outgoing message, whatever its origin.
 func (e *Engine) guard(chat string) error {
+	if e.Killed() {
+		return ErrKilled
+	}
+	if e.Cfg.ReadOnly {
+		return ErrReadOnly
+	}
 	if e.Cfg.Allowlist != nil && !e.Cfg.Allowlist[chat] {
 		return ErrNotAllowed
 	}
@@ -158,11 +202,17 @@ func (e *Engine) guard(chat string) error {
 	if n >= e.Cfg.DailyCap {
 		return ErrDailyCap
 	}
+	if m, err := e.St.SendsSince(time.Now().Add(-time.Minute).Unix()); err == nil && m >= e.Cfg.PerMinute {
+		return ErrPerMinute
+	}
 	return nil
 }
 
 // WithDisclaimer appends the periodic "sent by the assistant" notice (1st, 11th, 21st... message).
 func (e *Engine) withDisclaimer(chat, text string) (string, error) {
+	if c, err := e.St.GetContact(chat); err == nil && c.NoDisclaimer {
+		return text, nil
+	}
 	n, err := e.St.BumpAssistCounter(chat)
 	if err != nil {
 		return "", err
@@ -173,7 +223,14 @@ func (e *Engine) withDisclaimer(chat, text string) (string, error) {
 	return text, nil
 }
 
-func (e *Engine) sendNow(ctx context.Context, chat, text string) error {
+func (e *Engine) sendNow(ctx context.Context, chat, text string) (err error) {
+	defer func() {
+		res := "ok"
+		if err != nil {
+			res = "fail: " + Redact(err.Error())
+		}
+		e.St.Audit("system", "send", chat, res)
+	}()
 	if err := e.guard(chat); err != nil {
 		return err
 	}
@@ -188,21 +245,29 @@ func (e *Engine) sendNow(ctx context.Context, chat, text string) error {
 	}
 	id, err := e.Snd.SendText(ctx, chat, out)
 	if err != nil {
+		e.fails++
+		if e.Cfg.MaxFailures > 0 && e.fails >= e.Cfg.MaxFailures {
+			go e.Kill("auto-breaker") // שגיאות חוזרות: עוצרים לפני שוואטסאפ חוסם
+		}
 		return err
 	}
+	e.fails = 0
 	e.last = time.Now()
 	_ = e.St.LogSend(chat)
 	return e.St.SaveMessage(Message{ID: id, ChatJID: chat, Sender: "me", FromMe: true, ByAssist: true, Text: out, TS: time.Now().Unix()})
 }
 
 // ApproveDraft is the human approval step: optionally edits, then sends.
-func (e *Engine) ApproveDraft(ctx context.Context, id int64, edited *string) error {
+func (e *Engine) ApproveDraft(ctx context.Context, id int64, edited *string, confirmUnknown bool) error {
 	d, err := e.St.GetDraft(id)
 	if err != nil {
 		return err
 	}
 	if d.Status != "pending" {
 		return ErrBadStatus
+	}
+	if c, err := e.St.GetContact(d.ChatJID); err == nil && !c.Known && !confirmUnknown {
+		return ErrUnknown
 	}
 	text := d.Text
 	if edited != nil && strings.TrimSpace(*edited) != "" {
@@ -215,6 +280,7 @@ func (e *Engine) ApproveDraft(ctx context.Context, id int64, edited *string) err
 	if edited != nil && text != d.Text {
 		_ = e.St.SaveMessage(Message{ID: fmt.Sprintf("edit-%d", id), ChatJID: d.ChatJID, Sender: "me", FromMe: true, ByAssist: false, Text: text, TS: time.Now().Unix()})
 	}
+	e.St.Audit("ui", "approve_draft", d.ChatJID, "ok")
 	return e.St.SetDraft(id, "sent", &text)
 }
 

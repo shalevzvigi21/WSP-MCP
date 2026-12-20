@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -36,7 +37,7 @@ func digits(s string) string {
 // ConnectWA opens (or pairs, via QR in the terminal) the session stored in sessionPath.
 // expectedPhone guards against accidentally pairing the personal WhatsApp: if the paired
 // number differs, the session is refused and we log out.
-func ConnectWA(ctx context.Context, sessionPath, expectedPhone string, onMsg func(Message)) (*WAClient, error) {
+func ConnectWA(ctx context.Context, sessionPath, expectedPhone string, save func(Message) error, process func(Message), st *Store) (*WAClient, error) {
 	db, err := sql.Open("sqlite", "file:"+sessionPath+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
@@ -50,14 +51,30 @@ func ConnectWA(ctx context.Context, sessionPath, expectedPhone string, onMsg fun
 		return nil, err
 	}
 	cl := whatsmeow.NewClient(dev, waLog.Noop)
+	cl.SynchronousAck = true // אישור קבלה לוואטסאפ רק אחרי שהמטפל חזר, כלומר אחרי השמירה
 	w := &WAClient{cl: cl}
 
-	cl.AddEventHandler(func(ev any) {
-		if m, ok := ev.(*events.Message); ok {
-			if msg, ok := toMessage(m); ok {
-				onMsg(msg)
+	cl.AddEventHandlerWithSuccessStatus(func(ev any) bool {
+		switch m := ev.(type) {
+		case *events.Message:
+			msg, ok := w.toMessage(ctx, m)
+			if !ok {
+				return true
 			}
+			st.SetPushName(msg.ChatJID, m.Info.PushName)
+			if err := save(msg); err != nil {
+				return false // לא מאשרים: וואטסאפ ישלח שוב
+			}
+			go process(msg)
+		case *events.LoggedOut:
+			_ = st.KVSet("needs_pairing", "1")
+			log.Println("הסשן נותק מהטלפון: נדרש צימוד מחדש (QR)")
+		case *events.Disconnected:
+			log.Println("החיבור נותק, מתחבר מחדש אוטומטית")
+		case *events.Connected:
+			_ = st.KVSet("needs_pairing", "0")
 		}
+		return true
 	})
 
 	if cl.Store.ID == nil {
@@ -87,7 +104,26 @@ func ConnectWA(ctx context.Context, sessionPath, expectedPhone string, onMsg fun
 	return w, nil
 }
 
-func toMessage(m *events.Message) (Message, bool) {
+// resolveChat maps a hidden-user (LID) chat to the real phone-number JID when known.
+func (w *WAClient) resolveChat(ctx context.Context, m *events.Message) types.JID {
+	chat := m.Info.Chat
+	if chat.Server != types.HiddenUserServer {
+		return chat
+	}
+	alt := m.Info.SenderAlt
+	if m.Info.IsFromMe {
+		alt = m.Info.RecipientAlt
+	}
+	if !alt.IsEmpty() {
+		return alt.ToNonAD()
+	}
+	if pn, err := w.cl.Store.LIDs.GetPNForLID(ctx, chat); err == nil && !pn.IsEmpty() {
+		return pn.ToNonAD()
+	}
+	return chat
+}
+
+func (w *WAClient) toMessage(ctx context.Context, m *events.Message) (Message, bool) {
 	text := m.Message.GetConversation()
 	if text == "" {
 		text = m.Message.GetExtendedTextMessage().GetText()
@@ -95,7 +131,7 @@ func toMessage(m *events.Message) (Message, bool) {
 	if text == "" || m.Info.IsGroup || m.Info.Chat.Server == types.BroadcastServer {
 		return Message{}, false // רק שיחות פרטיות עם טקסט
 	}
-	return Message{ID: m.Info.ID, ChatJID: m.Info.Chat.String(), Sender: m.Info.Sender.String(),
+	return Message{ID: m.Info.ID, ChatJID: w.resolveChat(ctx, m).String(), Sender: m.Info.Sender.String(),
 		FromMe: m.Info.IsFromMe, Text: text, TS: m.Info.Timestamp.Unix()}, true
 }
 

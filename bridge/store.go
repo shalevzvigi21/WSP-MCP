@@ -1,8 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,22 +20,25 @@ const (
 )
 
 type Message struct {
-	ID       string `json:"id"`
-	ChatJID  string `json:"chat_jid"`
-	Sender   string `json:"sender"`
-	FromMe   bool   `json:"from_me"`
-	ByAssist bool   `json:"by_assistant"` // נשלח ע"י העוזר ולא ע"י שליו
-	Text     string `json:"text"`
-	TS       int64  `json:"ts"`
+	ID         string `json:"id"`
+	ChatJID    string `json:"chat_jid"`
+	Sender     string `json:"sender"`
+	FromMe     bool   `json:"from_me"`
+	ByAssist   bool   `json:"by_assistant"` // נשלח ע"י העוזר ולא ע"י שליו
+	Text       string `json:"text"`
+	TS         int64  `json:"ts"`
+	Suspicious bool   `json:"suspicious_injection,omitempty"`
 }
 
 type Contact struct {
-	JID      string `json:"jid"`
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`     // מטופל / חבר / משפחה / עבודה / לא מוכר
-	Tone     string `json:"tone"`     // רשמי / חברי / חם ...
-	Autonomy string `json:"autonomy"` // ראה קבועים
-	Notes    string `json:"notes"`
+	JID          string `json:"jid"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"`     // מטופל / חבר / משפחה / עבודה / לא מוכר
+	Tone         string `json:"tone"`     // רשמי / חברי / חם ...
+	Autonomy     string `json:"autonomy"` // ראה קבועים
+	Notes        string `json:"notes"`
+	NoDisclaimer bool   `json:"no_disclaimer"` // כיבוי תזכורת "נכתב ע"י העוזר" בצ'אט הזה
+	Known        bool   `json:"known"`         // הוגדר במפורש (לא ברירת מחדל)
 }
 
 type Draft struct {
@@ -73,8 +79,46 @@ CREATE TABLE IF NOT EXISTS drafts(
 CREATE TABLE IF NOT EXISTS send_log(ts INTEGER, chat_jid TEXT);
 CREATE TABLE IF NOT EXISTS chat_counters(chat_jid TEXT PRIMARY KEY, outgoing_assist INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS names(jid TEXT PRIMARY KEY, push_name TEXT);
+CREATE TABLE IF NOT EXISTS audit(ts INTEGER, actor TEXT, action TEXT, chat TEXT, result TEXT);
 `)
-	return err
+	if err != nil {
+		return err
+	}
+	// עמודות שנוספו אחרי הגרסה הראשונה (בטוח להרצה חוזרת)
+	for _, q := range []string{
+		`ALTER TABLE messages ADD COLUMN norm TEXT DEFAULT ''`,
+		`ALTER TABLE contacts ADD COLUMN no_disclaimer INTEGER DEFAULT 0`,
+	} {
+		if _, e := s.db.Exec(q); e != nil && !strings.Contains(e.Error(), "duplicate column") {
+			return e
+		}
+	}
+	return s.backfillNorm()
+}
+
+func (s *Store) backfillNorm() error {
+	rows, err := s.db.Query(`SELECT id,chat_jid,text FROM messages WHERE norm='' AND text<>''`)
+	if err != nil {
+		return err
+	}
+	type k struct{ id, chat, text string }
+	var todo []k
+	for rows.Next() {
+		var x k
+		if err := rows.Scan(&x.id, &x.chat, &x.text); err != nil {
+			rows.Close()
+			return err
+		}
+		todo = append(todo, x)
+	}
+	rows.Close()
+	for _, x := range todo {
+		if _, err := s.db.Exec(`UPDATE messages SET norm=? WHERE id=? AND chat_jid=?`, NormalizeHebrew(x.text), x.id, x.chat); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func b2i(b bool) int {
@@ -85,8 +129,8 @@ func b2i(b bool) int {
 }
 
 func (s *Store) SaveMessage(m Message) error {
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO messages(id,chat_jid,sender,from_me,by_assistant,text,ts) VALUES(?,?,?,?,?,?,?)`,
-		m.ID, m.ChatJID, m.Sender, b2i(m.FromMe), b2i(m.ByAssist), m.Text, m.TS)
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO messages(id,chat_jid,sender,from_me,by_assistant,text,ts,norm) VALUES(?,?,?,?,?,?,?,?)`,
+		m.ID, m.ChatJID, m.Sender, b2i(m.FromMe), b2i(m.ByAssist), m.Text, m.TS, NormalizeHebrew(m.Text))
 	return err
 }
 
@@ -100,6 +144,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 			return nil, err
 		}
 		m.FromMe, m.ByAssist = fm == 1, ba == 1
+		m.Suspicious = !m.FromMe && DetectInjection(m.Text)
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -109,7 +154,15 @@ const msgCols = `id,chat_jid,sender,from_me,by_assistant,text,ts`
 
 // Messages returns the latest `limit` messages of a chat, oldest first.
 func (s *Store) Messages(chat string, limit int) ([]Message, error) {
-	rows, err := s.db.Query(`SELECT `+msgCols+` FROM (SELECT * FROM messages WHERE chat_jid=? ORDER BY ts DESC LIMIT ?) ORDER BY ts ASC`, chat, limit)
+	return s.MessagesRange(chat, 0, 0, limit)
+}
+
+// MessagesRange: since/until are unix seconds; 0 = unbounded.
+func (s *Store) MessagesRange(chat string, since, until int64, limit int) ([]Message, error) {
+	if until == 0 {
+		until = 1 << 60
+	}
+	rows, err := s.db.Query(`SELECT `+msgCols+` FROM (SELECT * FROM messages WHERE chat_jid=? AND ts>=? AND ts<=? ORDER BY ts DESC LIMIT ?) ORDER BY ts ASC`, chat, since, until, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -117,8 +170,8 @@ func (s *Store) Messages(chat string, limit int) ([]Message, error) {
 }
 
 func (s *Store) Search(q string, limit int) ([]Message, error) {
-	like := "%" + strings.NewReplacer("%", `\%`, "_", `\_`).Replace(q) + "%"
-	rows, err := s.db.Query(`SELECT `+msgCols+` FROM messages WHERE text LIKE ? ESCAPE '\' ORDER BY ts DESC LIMIT ?`, like, limit)
+	like := "%" + strings.NewReplacer("%", `\%`, "_", `\_`).Replace(NormalizeHebrew(q)) + "%"
+	rows, err := s.db.Query(`SELECT `+msgCols+` FROM messages WHERE norm LIKE ? ESCAPE '\' ORDER BY ts DESC LIMIT ?`, like, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -135,10 +188,10 @@ type ChatSummary struct {
 
 func (s *Store) Chats(limit int) ([]ChatSummary, error) {
 	rows, err := s.db.Query(`
-SELECT m.chat_jid, COALESCE(c.name,''), COALESCE(c.kind,'לא מוכר'), m.text, m.ts
+SELECT m.chat_jid, COALESCE(NULLIF(c.name,''), n.push_name, ''), COALESCE(c.kind,'לא מוכר'), m.text, m.ts
 FROM messages m JOIN (SELECT chat_jid, MAX(ts) mx FROM messages GROUP BY chat_jid) l
   ON m.chat_jid=l.chat_jid AND m.ts=l.mx
-LEFT JOIN contacts c ON c.jid=m.chat_jid GROUP BY m.chat_jid ORDER BY m.ts DESC LIMIT ?`, limit)
+LEFT JOIN contacts c ON c.jid=m.chat_jid LEFT JOIN names n ON n.jid=m.chat_jid GROUP BY m.chat_jid ORDER BY m.ts DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -157,11 +210,16 @@ LEFT JOIN contacts c ON c.jid=m.chat_jid GROUP BY m.chat_jid ORDER BY m.ts DESC 
 // GetContact returns the contact, or a default (draft_only, לא מוכר) if unknown.
 func (s *Store) GetContact(jid string) (Contact, error) {
 	c := Contact{JID: jid, Kind: "לא מוכר", Tone: "רשמי", Autonomy: AutoDraftOnly}
-	err := s.db.QueryRow(`SELECT name,kind,tone,autonomy,notes FROM contacts WHERE jid=?`, jid).
-		Scan(&c.Name, &c.Kind, &c.Tone, &c.Autonomy, &c.Notes)
+	var nd int
+	err := s.db.QueryRow(`SELECT name,kind,tone,autonomy,notes,no_disclaimer FROM contacts WHERE jid=?`, jid).
+		Scan(&c.Name, &c.Kind, &c.Tone, &c.Autonomy, &c.Notes, &nd)
 	if err == sql.ErrNoRows {
+		var pn string
+		_ = s.db.QueryRow(`SELECT push_name FROM names WHERE jid=?`, jid).Scan(&pn)
+		c.Name = pn
 		return c, nil
 	}
+	c.NoDisclaimer, c.Known = nd == 1, true
 	return c, err
 }
 
@@ -173,9 +231,9 @@ func (s *Store) SetContact(c Contact) error {
 	if !validAutonomy(c.Autonomy) {
 		return fmt.Errorf("רמת עצמאות לא חוקית: %q", c.Autonomy)
 	}
-	_, err := s.db.Exec(`INSERT INTO contacts(jid,name,kind,tone,autonomy,notes) VALUES(?,?,?,?,?,?)
-ON CONFLICT(jid) DO UPDATE SET name=excluded.name,kind=excluded.kind,tone=excluded.tone,autonomy=excluded.autonomy,notes=excluded.notes`,
-		c.JID, c.Name, c.Kind, c.Tone, c.Autonomy, c.Notes)
+	_, err := s.db.Exec(`INSERT INTO contacts(jid,name,kind,tone,autonomy,notes,no_disclaimer) VALUES(?,?,?,?,?,?,?)
+ON CONFLICT(jid) DO UPDATE SET name=excluded.name,kind=excluded.kind,tone=excluded.tone,autonomy=excluded.autonomy,notes=excluded.notes,no_disclaimer=excluded.no_disclaimer`,
+		c.JID, c.Name, c.Kind, c.Tone, c.Autonomy, c.Notes, b2i(c.NoDisclaimer))
 	return err
 }
 
@@ -280,4 +338,146 @@ func (s *Store) KVGet(k string) string {
 func (s *Store) KVSet(k, v string) error {
 	_, err := s.db.Exec(`INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v)
 	return err
+}
+
+// ---- שמות, הקשר, "מה דורש תשובה", חיפוש אנשי קשר, יומן ביקורת ----
+
+func (s *Store) SetPushName(jid, name string) {
+	if name == "" {
+		return
+	}
+	_, _ = s.db.Exec(`INSERT INTO names(jid,push_name) VALUES(?,?) ON CONFLICT(jid) DO UPDATE SET push_name=excluded.push_name`, jid, name)
+}
+
+func (s *Store) FindContacts(q string, limit int) ([]Contact, error) {
+	like := "%" + q + "%"
+	rows, err := s.db.Query(`
+SELECT jid, name, kind, tone, autonomy, 1 FROM contacts WHERE name LIKE ? OR jid LIKE ?
+UNION
+SELECT jid, push_name, 'לא מוכר', 'רשמי', 'draft_only', 0 FROM names
+ WHERE (push_name LIKE ? OR jid LIKE ?) AND jid NOT IN (SELECT jid FROM contacts) LIMIT ?`, like, like, like, like, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Contact
+	for rows.Next() {
+		var c Contact
+		var known int
+		if err := rows.Scan(&c.JID, &c.Name, &c.Kind, &c.Tone, &c.Autonomy, &known); err != nil {
+			return nil, err
+		}
+		c.Known = known == 1
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// Context returns n messages before and after a given message in its chat.
+func (s *Store) Context(chat, id string, n int) ([]Message, error) {
+	var ts int64
+	if err := s.db.QueryRow(`SELECT ts FROM messages WHERE chat_jid=? AND id=?`, chat, id).Scan(&ts); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT `+msgCols+` FROM (
+SELECT * FROM (SELECT * FROM messages WHERE chat_jid=? AND ts<=? ORDER BY ts DESC LIMIT ?)
+UNION SELECT * FROM (SELECT * FROM messages WHERE chat_jid=? AND ts>? ORDER BY ts ASC LIMIT ?)) ORDER BY ts`,
+		chat, ts, n+1, chat, ts, n)
+	if err != nil {
+		return nil, err
+	}
+	return scanMessages(rows)
+}
+
+type PendingChat struct {
+	JID      string `json:"jid"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	LastText string `json:"last_text"`
+	LastTS   int64  `json:"last_ts"`
+	WaitingH int64  `json:"waiting_hours"`
+	Score    int    `json:"priority_score"`
+}
+
+// NeedsReply: chats whose last message is from the other side. Ranked by closeness of
+// the relationship (patients/family first) and how long they have waited.
+func (s *Store) NeedsReply(limit int, now int64) ([]PendingChat, error) {
+	cs, err := s.Chats(500)
+	if err != nil {
+		return nil, err
+	}
+	weight := map[string]int{"מטופל": 50, "משפחה": 40, "עבודה": 30, "חבר": 20, "לא מוכר": 5}
+	var out []PendingChat
+	for _, c := range cs {
+		var fm int
+		if err := s.db.QueryRow(`SELECT from_me FROM messages WHERE chat_jid=? ORDER BY ts DESC LIMIT 1`, c.JID).Scan(&fm); err != nil || fm == 1 {
+			continue
+		}
+		h := (now - c.LastTS) / 3600
+		sc := weight[c.Kind] + int(min64(h, 48))
+		if IsSchedulingIntent(c.LastText) {
+			sc += 15
+		}
+		out = append(out, PendingChat{c.JID, c.Name, c.Kind, c.LastText, c.LastTS, h, sc})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func chatTag(jid string) string { // מזהה אנונימי: בלי מספר טלפון ביומן
+	h := sha256.Sum256([]byte(jid))
+	return hex.EncodeToString(h[:4])
+}
+
+// Audit records a tool/action call without message content or phone numbers.
+func (s *Store) Audit(actor, action, chat, result string) {
+	t := ""
+	if chat != "" {
+		t = chatTag(chat)
+	}
+	_, _ = s.db.Exec(`INSERT INTO audit(ts,actor,action,chat,result) VALUES(?,?,?,?,?)`, time.Now().Unix(), actor, action, t, result)
+}
+
+type AuditRow struct {
+	TS     int64  `json:"ts"`
+	Actor  string `json:"actor"`
+	Action string `json:"action"`
+	Chat   string `json:"chat"`
+	Result string `json:"result"`
+}
+
+func (s *Store) AuditList(limit int) ([]AuditRow, error) {
+	rows, err := s.db.Query(`SELECT ts,actor,action,chat,result FROM audit ORDER BY ts DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditRow
+	for rows.Next() {
+		var a AuditRow
+		if err := rows.Scan(&a.TS, &a.Actor, &a.Action, &a.Chat, &a.Result); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// PruneAudit deletes audit entries older than 30 days.
+func (s *Store) PruneAudit() {
+	_, _ = s.db.Exec(`DELETE FROM audit WHERE ts<?`, time.Now().Add(-30*24*time.Hour).Unix())
+}
+
+func (s *Store) RejectAllPending() {
+	_, _ = s.db.Exec(`UPDATE drafts SET status='rejected' WHERE status='pending'`)
 }
