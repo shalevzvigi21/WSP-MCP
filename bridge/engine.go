@@ -39,7 +39,7 @@ type Config struct {
 	PerMinute            int           // מקסימום הודעות בדקה
 	MaxFailures          int           // כשלי שליחה ברצף עד עצירה אוטומטית
 	ReadOnly             bool          // אין שליחה ואין מענה אוטומטי
-	AllowMCPConfirm      bool          // אישור שליחה בתוך שיחה עם Claude ("אשר")
+	AllowMCPConfirm      bool          // אישור שליחה בחלון אישור שנפתח לשלו בתוך Claude
 	MinConfirmAge        time.Duration // גיל מינימלי של טיוטה לפני אישור דרך MCP
 	ActiveFrom, ActiveTo int           // שעות פעילות לשליחה אוטומטית, בדקות מחצות. שניהם 0 = תמיד
 	Allowlist            map[string]bool
@@ -105,7 +105,7 @@ var (
 	ErrNoMCPConfirm  = errors.New("אישור בתוך שיחה כבוי. אשר בממשק הגשר")
 	ErrConfirmDenied = errors.New("אישור בשיחה אפשרי רק לטיוטה שנוצרה ע\"י Claude לנמען מוגדר")
 	ErrTextMismatch  = errors.New("הטקסט שנשלח לאישור שונה מהטיוטה. הצג למשתמש את הטקסט המדויק ובקש אישור מחדש")
-	ErrNoApproval    = errors.New("חסר ציטוט של אישור מפורש מהמשתמש (למשל \"אשר\")")
+	ErrNoApproval    = errors.New("חסר אישור של שלו בחלון האישור. עדכן את שרת ה-MCP, או אשר בממשק הגשר")
 	ErrTooFast       = errors.New("הטיוטה נוצרה הרגע. הצג אותה למשתמש והמתן לאישור שלו")
 	ErrSuspicious    = errors.New("בשיחה יש הודעה חשודה בהזרקת פקודה. אשר ידנית בממשק הגשר")
 	ErrConfirmRate   = errors.New("יותר מדי אישורים בשיחה בזמן קצר. אשר בממשק הגשר")
@@ -330,30 +330,11 @@ func IsSchedulingIntent(text string) bool {
 	return false
 }
 
-var approveWords = map[string]bool{"אשר": true, "אישור": true, "מאשר": true, "שלח": true, "תשלח": true, "כן": true, "סבבה": true, "אוקיי": true, "בסדר": true, "approve": true, "send": true, "ok": true, "yes": true}
-var denyWords = map[string]bool{"לא": true, "אל": true, "בטל": true, "עצור": true, "no": true, "dont": true, "stop": true, "cancel": true}
-
-// approvalQuote checks that the user's own words (quoted by Claude) look like a clear approval.
-func approvalQuote(q string) bool {
-	q = strings.ToLower(strings.TrimSpace(q))
-	if q == "" || len([]rune(q)) > 40 {
-		return false
-	}
-	ok := false
-	for _, w := range strings.Fields(strings.NewReplacer(".", " ", ",", " ", "!", " ", "'", "").Replace(q)) {
-		if denyWords[w] {
-			return false
-		}
-		if approveWords[w] {
-			ok = true
-		}
-	}
-	return ok
-}
-
-// ConfirmFromMCP lets Shalev approve a draft by saying "אשר" in a live Claude chat.
-// It is deliberately narrower than the UI approval: see the checks below.
-func (e *Engine) ConfirmFromMCP(ctx context.Context, id int64, text, quote string) error {
+// ConfirmFromMCP sends a draft that Shalev approved in the dialog the MCP server opened for him.
+// humanConfirmed is set by the MCP server from his answer in that dialog, never by the model: a quote
+// relayed by the model proves nothing. The bridge trusts whoever holds the token, so this does not stop
+// a local program that reads the token file. Deliberately narrower than the UI approval: see the checks.
+func (e *Engine) ConfirmFromMCP(ctx context.Context, id int64, text string, humanConfirmed bool) error {
 	if !e.Cfg.AllowMCPConfirm {
 		return ErrNoMCPConfirm
 	}
@@ -373,7 +354,7 @@ func (e *Engine) ConfirmFromMCP(ctx context.Context, id int64, text, quote strin
 	if strings.TrimSpace(text) != strings.TrimSpace(d.Text) {
 		return ErrTextMismatch
 	}
-	if !approvalQuote(quote) {
+	if !humanConfirmed {
 		return ErrNoApproval
 	}
 	if time.Since(time.Unix(d.CreatedAt, 0)) < e.Cfg.MinConfirmAge {
@@ -389,7 +370,7 @@ func (e *Engine) ConfirmFromMCP(ctx context.Context, id int64, text, quote strin
 	if n := e.St.AuditCount("confirm_draft_mcp", time.Now().Add(-10*time.Minute).Unix()); n >= 5 {
 		return ErrConfirmRate
 	}
-	e.St.Audit("mcp", "confirm_draft_mcp", d.ChatJID, "approved_by_quote")
+	e.St.Audit("mcp", "confirm_draft_mcp", d.ChatJID, "approved_in_dialog")
 	return e.ApproveDraft(ctx, id, nil, false)
 }
 

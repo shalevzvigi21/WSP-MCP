@@ -64,6 +64,10 @@ func (a *API) uiRoutes(mux *http.ServeMux) {
 		js(w, out, err)
 	}))
 	mux.HandleFunc("POST /api/ui/approve", a.auth(func(w http.ResponseWriter, r *http.Request) {
+		if a.actor(r) == "mcp" { // אישור בלוח הבקרה: רק מהדפדפן של שלו
+			http.Error(w, "אישור אפשרי רק מהממשק", http.StatusForbidden)
+			return
+		}
 		var q struct {
 			ID             int64  `json:"id"`
 			Text           string `json:"text"`
