@@ -157,15 +157,15 @@ func (a *API) Handler() http.Handler {
 	}))
 	mux.HandleFunc("POST /api/drafts/confirm", a.auth(func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
-			ID    int64
-			Text  string
-			Quote string
+			ID             int64
+			Text           string
+			HumanConfirmed bool // רק שרת ה-MCP קובע, לפי תשובת שלו בחלון האישור
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&q); err != nil {
 			http.Error(w, "בקשה לא תקינה", 400)
 			return
 		}
-		if err := a.E.ConfirmFromMCP(r.Context(), q.ID, q.Text, q.Quote); err != nil {
+		if err := a.E.ConfirmFromMCP(r.Context(), q.ID, q.Text, q.HumanConfirmed); err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
