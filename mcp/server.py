@@ -112,7 +112,7 @@ def draft_message(chat_jid: str, text: str) -> dict:
     """יצירת טיוטה בלבד. ההודעה לא נשלחת עד ששלו מאשר בחלון האישור או בלוח הבקרה."""
     r = _call("POST", "/api/drafts", json={"ChatJID": chat_jid, "Text": text})
     return {**r, "status": "pending", "preview": text,
-            "note": "הצג לשלו את הטקסט. כשהוא רוצה לשלוח, קרא ל-confirm_draft: ייפתח לו חלון, ורק האישור שלו שם שולח."}
+            "note": "הצג לשלו את הטקסט. כשהוא רוצה לשלוח, קרא ל-confirm_draft: רק אישור שלו בחלון שנפתח, או בלוח הבקרה, שולח."}
 
 
 class SendApproval(BaseModel):
@@ -168,7 +168,10 @@ async def confirm_draft(draft_id: int, ctx: Context) -> dict:
             answer = await ctx.elicit(_dialog_text(draft, contact), SendApproval)
         except (ValueError, McpError):  # תשובה חסרה או חלון שנכשל: לא אישור
             pass
-    if answer is None or answer.action != "accept" or answer.data.approve is not True:
+    if answer is None or answer.action == "cancel":  # גם אפליקציה שלא הצליחה להציג את החלון מחזירה cancel
+        return {**panel, "note": "לא התקבלה תשובה: החלון נסגר, או שהאפליקציה לא הציגה אותו. ההודעה לא נשלחה. "
+                                 "אל תגיד ששלו סירב. הפנה אותו ללוח הבקרה, בלשונית טיוטות."}
+    if answer.action != "accept" or answer.data.approve is not True:
         return {"status": "not_approved", "draft_id": draft_id, "note": "שלו לא אישר בחלון. ההודעה לא נשלחה והטיוטה עדיין ממתינה."}
     # הגשר משווה את הטקסט שהוצג לטיוטה השמורה, ודוחה אם השתנתה בינתיים
     return _call("POST", "/api/drafts/confirm", json={"ID": draft_id, "Text": draft["text"], "HumanConfirmed": True})

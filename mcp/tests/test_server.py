@@ -123,10 +123,17 @@ def test_confirm_sends_only_what_the_human_saw(monkeypatch):
 
 
 @pytest.mark.parametrize("answer", [
-    reply("decline"), reply("cancel"), reply("accept", {"approve": False}), reply("accept", {}), reply("accept")])
+    reply("decline"), reply("accept", {"approve": False}), reply("accept", {})])
 def test_anything_but_explicit_approval_does_not_send(monkeypatch, answer):
     out, posts, shown = run_confirm(monkeypatch, answer)
     assert shown and not posts and "not_approved" in out
+
+
+@pytest.mark.parametrize("answer", [reply("cancel"), reply("accept")])
+def test_unanswered_dialog_points_to_panel(monkeypatch, answer):
+    """אפליקציה שלא מצליחה להציג את החלון מחזירה cancel. אסור לדווח על זה כסירוב של שלו."""
+    out, posts, shown = run_confirm(monkeypatch, answer)
+    assert shown and not posts and "needs_panel" in out and "not_approved" not in out and server.BASE in out
 
 
 def test_model_cannot_supply_approval(monkeypatch):
